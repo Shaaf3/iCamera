@@ -20,4 +20,252 @@ jobs:
           cat > settings.gradle <<'EOF'
           pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
           dependencyResolutionManagement { repositories { google(); mavenCentral() } }
-          inclu
+          include ':app'
+          EOF
+          echo "android.useAndroidX=true" > gradle.properties
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+            namespace 'com.shaaf.ilook'
+            compileSdk 34
+            defaultConfig {
+              applicationId 'com.shaaf.ilook'
+              minSdk 29
+              targetSdk 34
+              versionCode 1
+              versionName '1.0'
+            }
+            compileOptions {
+              sourceCompatibility JavaVersion.VERSION_17
+              targetCompatibility JavaVersion.VERSION_17
+            }
+          }
+          dependencies {
+            implementation platform('org.jetbrains.kotlin:kotlin-bom:1.8.22')
+            implementation 'androidx.activity:activity:1.9.3'
+            implementation 'androidx.camera:camera-camera2:1.3.4'
+            implementation 'androidx.camera:camera-lifecycle:1.3.4'
+            implementation 'androidx.camera:camera-view:1.3.4'
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-feature android:name="android.hardware.camera" />
+            <uses-permission android:name="android.permission.CAMERA" />
+            <application android:label="Camera" android:icon="@android:drawable/ic_menu_camera"
+                android:theme="@android:style/Theme.Material.NoActionBar">
+              <activity android:name=".MainActivity" android:exported="true"
+                  android:screenOrientation="portrait">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN" />
+                  <category android:name="android.intent.category.LAUNCHER" />
+                </intent-filter>
+              </activity>
+            </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/com/shaaf/ilook/MainActivity.java <<'EOF'
+          package com.shaaf.ilook;
+
+          import android.Manifest;
+          import android.content.ContentValues;
+          import android.graphics.*;
+          import android.graphics.drawable.GradientDrawable;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.provider.MediaStore;
+          import android.view.*;
+          import android.widget.*;
+          import androidx.activity.ComponentActivity;
+          import androidx.activity.result.contract.ActivityResultContracts;
+          import androidx.camera.core.*;
+          import androidx.camera.lifecycle.ProcessCameraProvider;
+          import androidx.camera.view.PreviewView;
+          import androidx.core.content.ContextCompat;
+          import java.io.*;
+          import java.util.concurrent.*;
+
+          public class MainActivity extends ComponentActivity {
+            private PreviewView preview;
+            private ImageCapture capture;
+            private boolean front = false;
+            private final ExecutorService worker = Executors.newSingleThreadExecutor();
+
+            @Override protected void onCreate(Bundle b) {
+              super.onCreate(b);
+              FrameLayout root = new FrameLayout(this);
+              root.setBackgroundColor(Color.BLACK);
+              preview = new PreviewView(this);
+              root.addView(preview, new FrameLayout.LayoutParams(-1, -1));
+
+              FrameLayout bar = new FrameLayout(this);
+              bar.setBackground(glass(dp(48)));
+              FrameLayout.LayoutParams bp = new FrameLayout.LayoutParams(-1, dp(112), Gravity.BOTTOM);
+              bp.setMargins(dp(20), 0, dp(20), dp(48));
+              root.addView(bar, bp);
+
+              View shutter = new View(this);
+              GradientDrawable s = new GradientDrawable();
+              s.setShape(GradientDrawable.OVAL);
+              s.setColor(Color.WHITE);
+              s.setStroke(dp(6), 0x80FFFFFF);
+              shutter.setBackground(s);
+              shutter.setContentDescription("Take photo");
+              shutter.setOnClickListener(v -> takePhoto(v));
+              bar.addView(shutter, new FrameLayout.LayoutParams(dp(84), dp(84), Gravity.CENTER));
+
+              TextView flip = new TextView(this);
+              flip.setText("⟲");
+              flip.setTextSize(30);
+              flip.setTextColor(Color.WHITE);
+              flip.setGravity(Gravity.CENTER);
+              flip.setBackground(glass(dp(32)));
+              flip.setContentDescription("Switch camera");
+              flip.setOnClickListener(v -> { front = !front; startCamera(); });
+              FrameLayout.LayoutParams fp = new FrameLayout.LayoutParams(dp(64), dp(64),
+                  Gravity.END | Gravity.CENTER_VERTICAL);
+              fp.setMarginEnd(dp(24));
+              bar.addView(flip, fp);
+              setContentView(root);
+              preview.setImplementationMode(PreviewView.ImplementationMode.COMPATIBLE);
+              if (android.os.Build.VERSION.SDK_INT >= 33) {
+                bar.setBackground(null);
+                flip.setBackground(null);
+                root.addOnLayoutChangeListener((v, a1, a2, a3, a4, a5, a6, a7, a8) ->
+                    root.post(() -> liquidGlass(bar, flip)));
+              }
+
+              registerForActivityResult(new ActivityResultContracts.RequestPermission(), ok -> {
+                if (ok) startCamera(); else toast("Please allow the camera");
+              }).launch(Manifest.permission.CAMERA);
+            }
+
+            @androidx.annotation.RequiresApi(33)
+            private void liquidGlass(View bar, View flip) {
+              RuntimeShader sh = new RuntimeShader("""
+                  uniform shader img;
+                  uniform float4 bar;
+                  uniform float4 btn;
+                  float sdf(float2 p, float4 r) {
+                    float2 h = (r.zw - r.xy) * 0.5;
+                    float rad = min(h.x, h.y);
+                    float2 q = abs(p - r.xy - h) - h + rad;
+                    return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - rad;
+                  }
+                  half4 glass(float2 p, float4 r) {
+                    float d = sdf(p, r);
+                    float rad = min(r.z - r.x, r.w - r.y) * 0.5;
+                    float2 n = normalize(float2(
+                        sdf(p + float2(1, 0), r) - sdf(p - float2(1, 0), r),
+                        sdf(p + float2(0, 1), r) - sdf(p - float2(0, 1), r)) + 0.0001);
+                    float edge = 1.0 - clamp(-d / (rad * 0.7), 0.0, 1.0);
+                    float2 q = p - n * edge * edge * rad * 0.7;
+                    half4 c = half4(0);
+                    for (int x = -3; x <= 3; x++) {
+                      for (int y = -3; y <= 3; y++) {
+                        c += img.eval(q + float2(x, y) * 7.0);
+                      }
+                    }
+                    c /= 49.0;
+                    c.rgb = mix(c.rgb, half3(1), 0.14);
+                    c.rgb += half3(smoothstep(-5.0, 0.0, d) * (0.2 + 0.35 * abs(n.y)));
+                    return c;
+                  }
+                  half4 main(float2 p) {
+                    if (sdf(p, btn) < 0.0) return glass(p, btn);
+                    if (sdf(p, bar) < 0.0) return glass(p, bar);
+                    return img.eval(p);
+                  }
+                  """);
+              sh.setFloatUniform("bar", bar.getLeft(), bar.getTop(), bar.getRight(), bar.getBottom());
+              float x = bar.getLeft() + flip.getLeft(), y = bar.getTop() + flip.getTop();
+              sh.setFloatUniform("btn", x, y, x + flip.getWidth(), y + flip.getHeight());
+              preview.setRenderEffect(RenderEffect.createRuntimeShaderEffect(sh, "img"));
+            }
+
+            private GradientDrawable glass(int radius) {
+              GradientDrawable g = new GradientDrawable(GradientDrawable.Orientation.TL_BR,
+                  new int[]{0x66FFFFFF, 0x1AFFFFFF, 0x40FFFFFF});
+              g.setCornerRadius(radius);
+              g.setStroke(dp(1), 0x99FFFFFF);
+              return g;
+            }
+
+            private int dp(int v) { return (int) (v * getResources().getDisplayMetrics().density); }
+
+            private void toast(String t) { Toast.makeText(this, t, Toast.LENGTH_SHORT).show(); }
+
+            private void startCamera() {
+              var future = ProcessCameraProvider.getInstance(this);
+              future.addListener(() -> {
+                try {
+                  ProcessCameraProvider p = future.get();
+                  Preview view = new Preview.Builder().build();
+                  view.setSurfaceProvider(preview.getSurfaceProvider());
+                  capture = new ImageCapture.Builder()
+                      .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY).build();
+                  p.unbindAll();
+                  p.bindToLifecycle(this, front ? CameraSelector.DEFAULT_FRONT_CAMERA
+                      : CameraSelector.DEFAULT_BACK_CAMERA, view, capture);
+                } catch (Exception e) { toast("Camera could not start"); }
+              }, ContextCompat.getMainExecutor(this));
+            }
+
+            private void takePhoto(View button) {
+              if (capture == null) return;
+              button.setEnabled(false);
+              capture.takePicture(worker, new ImageCapture.OnImageCapturedCallback() {
+                @Override public void onCaptureSuccess(ImageProxy image) {
+                  String msg = "Saved to Gallery";
+                  try { save(image); } catch (Throwable e) { msg = "Could not save photo"; }
+                  image.close();
+                  done(button, msg);
+                }
+                @Override public void onError(ImageCaptureException e) { done(button, "Photo failed"); }
+              });
+            }
+
+            private void done(View button, String msg) {
+              runOnUiThread(() -> { button.setEnabled(true); toast(msg); });
+            }
+
+            private void save(ImageProxy image) throws IOException {
+              var buf = image.getPlanes()[0].getBuffer();
+              byte[] data = new byte[buf.remaining()];
+              buf.get(data);
+              Bitmap src = BitmapFactory.decodeByteArray(data, 0, data.length);
+              Matrix m = new Matrix();
+              m.postRotate(image.getImageInfo().getRotationDegrees());
+              src = Bitmap.createBitmap(src, 0, 0, src.getWidth(), src.getHeight(), m, true);
+
+              // Warm, slightly bright look
+              ColorMatrix look = new ColorMatrix(new float[]{
+                  1.04f, 0, 0, 0, 4,
+                  0, 1.01f, 0, 0, 3,
+                  0, 0, 0.95f, 0, 2,
+                  0, 0, 0, 1, 0});
+              ColorMatrix sat = new ColorMatrix();
+              sat.setSaturation(1.06f);
+              look.postConcat(sat);
+              Bitmap out = Bitmap.createBitmap(src.getWidth(), src.getHeight(), Bitmap.Config.ARGB_8888);
+              Paint paint = new Paint();
+              paint.setColorFilter(new ColorMatrixColorFilter(look));
+              new Canvas(out).drawBitmap(src, 0, 0, paint);
+
+              ContentValues cv = new ContentValues();
+              cv.put(MediaStore.Images.Media.DISPLAY_NAME, "IMG_" + System.currentTimeMillis() + ".jpg");
+              cv.put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg");
+              cv.put(MediaStore.Images.Media.RELATIVE_PATH, "DCIM/Camera");
+              Uri uri = getContentResolver().insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cv);
+              try (OutputStream os = getContentResolver().openOutputStream(uri)) {
+                out.compress(Bitmap.CompressFormat.JPEG, 95, os);
+              }
+            }
+          }
+          EOF
+      - name: Build
+        run: gradle -p cam assembleDebug --stacktrace
+      - uses: actions/upload-artifact@v4
+        with:
+          name: camera-apk
+          path: cam/app/build/outputs/apk/debug/app-debug.apk
