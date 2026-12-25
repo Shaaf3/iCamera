@@ -46,12 +46,15 @@ jobs:
             implementation 'androidx.camera:camera-camera2:1.3.4'
             implementation 'androidx.camera:camera-lifecycle:1.3.4'
             implementation 'androidx.camera:camera-view:1.3.4'
+            implementation 'androidx.camera:camera-video:1.3.4'
+            implementation 'androidx.camera:camera-extensions:1.3.4'
           }
           EOF
           cat > app/src/main/AndroidManifest.xml <<'EOF'
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
             <uses-feature android:name="android.hardware.camera" />
             <uses-permission android:name="android.permission.CAMERA" />
+            <uses-permission android:name="android.permission.RECORD_AUDIO" />
             <application android:label="Camera" android:icon="@android:drawable/ic_menu_camera"
                 android:theme="@android:style/Theme.Material.NoActionBar">
               <activity android:name=".MainActivity" android:exported="true"
@@ -72,72 +75,364 @@ jobs:
           import android.graphics.*;
           import android.graphics.drawable.GradientDrawable;
           import android.net.Uri;
-          import android.os.Bundle;
+          import android.os.*;
           import android.provider.MediaStore;
           import android.view.*;
           import android.widget.*;
           import androidx.activity.ComponentActivity;
           import androidx.activity.result.contract.ActivityResultContracts;
           import androidx.camera.core.*;
-          import androidx.camera.lifecycle.ProcessCameraProvider;
-          import androidx.camera.view.PreviewView;
+          import androidx.camera.video.*;
+          import androidx.camera.view.*;
+          import androidx.camera.view.video.AudioConfig;
           import androidx.core.content.ContextCompat;
           import java.io.*;
           import java.util.concurrent.*;
+          import java.util.ArrayList;
+          import androidx.camera.lifecycle.ProcessCameraProvider;
+          import androidx.camera.extensions.*;
 
           public class MainActivity extends ComponentActivity {
             private PreviewView preview;
-            private ImageCapture capture;
-            private boolean front = false;
+            private LifecycleCameraController cam;
+            private Recording recording;
+            private boolean front, video, grid, look = true, sound = true, busy;
+            private int flash, timer, ev, quality;
+            private View shutter, lines;
+            private static final String[] NAMES = {"PHOTO", "VIDEO", "PORTRAIT", "NIGHT", "PANO"};
+            private final TextView[] tabs = new TextView[5];
+            private int mode;
+            private ExtensionsManager ext;
+            private LinearLayout modes, lenses;
+            private final ArrayList<Bitmap> shots = new ArrayList<>();
+            private LinearLayout tools;
             private final ExecutorService worker = Executors.newSingleThreadExecutor();
 
             @Override protected void onCreate(Bundle b) {
               super.onCreate(b);
+              getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
               FrameLayout root = new FrameLayout(this);
               root.setBackgroundColor(Color.BLACK);
               preview = new PreviewView(this);
+              preview.setImplementationMode(PreviewView.ImplementationMode.COMPATIBLE);
               root.addView(preview, new FrameLayout.LayoutParams(-1, -1));
+              cam = new LifecycleCameraController(this);
+              cam.setImageCaptureFlashMode(ImageCapture.FLASH_MODE_OFF);
+              preview.setController(cam); // pinch to zoom and tap to focus
+
+              lines = new View(this) {
+                @Override protected void onDraw(Canvas c) {
+                  Paint p = new Paint();
+                  p.setColor(0x80FFFFFF);
+                  p.setStrokeWidth(2);
+                  for (int i = 1; i < 3; i++) {
+                    c.drawLine(getWidth() * i / 3f, 0, getWidth() * i / 3f, getHeight(), p);
+                    c.drawLine(0, getHeight() * i / 3f, getWidth(), getHeight() * i / 3f, p);
+                  }
+                }
+              };
+              lines.setVisibility(View.GONE);
+              root.addView(lines, new FrameLayout.LayoutParams(-1, -1));
+
+              tools = new LinearLayout(this);
+              FrameLayout.LayoutParams tp = new FrameLayout.LayoutParams(-1, dp(48), Gravity.TOP);
+              tp.setMargins(dp(8), dp(44), dp(8), 0);
+              root.addView(tools, tp);
+              drawTools();
+
+              lenses = new LinearLayout(this);
+              for (float z : new float[]{0.6f, 1f, 3f, 5f}) {
+                lenses.addView(button((z < 1 ? ".6" : String.valueOf((int) z)) + "×", v -> zoom(z)),
+                    new LinearLayout.LayoutParams(dp(56), dp(40)));
+              }
+              FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(-2, dp(40),
+                  Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+              lp.bottomMargin = dp(224);
+              root.addView(lenses, lp);
+              modes = new LinearLayout(this);
+              for (int k = 0; k < 5; k++) {
+                final int m = k;
+                tabs[k] = button(NAMES[k], v -> setMode(m));
+                tabs[k].setTextSize(12);
+                modes.addView(tabs[k], new LinearLayout.LayoutParams(0, -1, 1));
+              }
+              FrameLayout.LayoutParams mp = new FrameLayout.LayoutParams(-1, dp(40), Gravity.BOTTOM);
+              mp.setMargins(dp(12), 0, dp(12), dp(172));
+              root.addView(modes, mp);
+              SeekBar slider = new SeekBar(this);
+              slider.setContentDescription("Zoom");
+              slider.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+                @Override public void onProgressChanged(SeekBar bar, int value, boolean user) {
+                  if (user) cam.setLinearZoom(value / 100f);
+                }
+                @Override public void onStartTrackingTouch(SeekBar bar) {}
+                @Override public void onStopTrackingTouch(SeekBar bar) {}
+              });
+              cam.getZoomState().observe(this, z -> {
+                slider.setProgress(Math.round(z.getLinearZoom() * 100));
+                slider.setContentDescription(String.format("Zoom %.1f times", z.getZoomRatio()));
+              });
+              FrameLayout.LayoutParams zp = new FrameLayout.LayoutParams(-1, dp(40), Gravity.BOTTOM);
+              zp.setMargins(dp(48), 0, dp(48), dp(272));
+              root.addView(slider, zp);
+              loadExtensions();
 
               FrameLayout bar = new FrameLayout(this);
               bar.setBackground(glass(dp(48)));
               FrameLayout.LayoutParams bp = new FrameLayout.LayoutParams(-1, dp(112), Gravity.BOTTOM);
               bp.setMargins(dp(20), 0, dp(20), dp(48));
               root.addView(bar, bp);
-
-              View shutter = new View(this);
-              GradientDrawable s = new GradientDrawable();
-              s.setShape(GradientDrawable.OVAL);
-              s.setColor(Color.WHITE);
-              s.setStroke(dp(6), 0x80FFFFFF);
-              shutter.setBackground(s);
-              shutter.setContentDescription("Take photo");
-              shutter.setOnClickListener(v -> takePhoto(v));
+              shutter = new View(this);
+              shutter.setContentDescription("Shutter");
+              shutter.setOnClickListener(v -> press());
               bar.addView(shutter, new FrameLayout.LayoutParams(dp(84), dp(84), Gravity.CENTER));
-
-              TextView flip = new TextView(this);
-              flip.setText("⟲");
+              TextView flip = button("⟲", v -> {
+                if (recording != null || busy) return;
+                front = !front;
+                setMode(mode);
+              });
               flip.setTextSize(30);
-              flip.setTextColor(Color.WHITE);
-              flip.setGravity(Gravity.CENTER);
-              flip.setBackground(glass(dp(32)));
-              flip.setContentDescription("Switch camera");
-              flip.setOnClickListener(v -> { front = !front; startCamera(); });
               FrameLayout.LayoutParams fp = new FrameLayout.LayoutParams(dp(64), dp(64),
                   Gravity.END | Gravity.CENTER_VERTICAL);
               fp.setMarginEnd(dp(24));
               bar.addView(flip, fp);
               setContentView(root);
-              preview.setImplementationMode(PreviewView.ImplementationMode.COMPATIBLE);
-              if (android.os.Build.VERSION.SDK_INT >= 33) {
+              setMode(0);
+              if (Build.VERSION.SDK_INT >= 33) {
                 bar.setBackground(null);
                 flip.setBackground(null);
+                for (ViewGroup g : new ViewGroup[]{tools, modes, lenses}) {
+                  g.setTag("glass");
+                  for (int k = 0; k < g.getChildCount(); k++) g.getChildAt(k).setBackground(null);
+                }
                 root.addOnLayoutChangeListener((v, a1, a2, a3, a4, a5, a6, a7, a8) ->
                     root.post(() -> liquidGlass(bar, flip)));
               }
+              registerForActivityResult(new ActivityResultContracts.RequestMultiplePermissions(), r -> {
+                if (Boolean.TRUE.equals(r.get(Manifest.permission.CAMERA))) cam.bindToLifecycle(this);
+                else toast("Please allow the camera");
+                sound = Boolean.TRUE.equals(r.get(Manifest.permission.RECORD_AUDIO));
+                drawTools();
+              }).launch(new String[]{Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO});
+            }
 
-              registerForActivityResult(new ActivityResultContracts.RequestPermission(), ok -> {
-                if (ok) startCamera(); else toast("Please allow the camera");
-              }).launch(Manifest.permission.CAMERA);
+            private TextView button(String text, View.OnClickListener tap) {
+              TextView t = new TextView(this);
+              t.setText(text);
+              t.setTextColor(Color.WHITE);
+              t.setTextSize(13);
+              t.setGravity(Gravity.CENTER);
+              t.setBackground(glass(dp(24)));
+              t.setOnClickListener(tap);
+              return t;
+            }
+
+            private void tool(String text, Runnable action) {
+              tools.addView(button(text, v -> {
+                if (recording != null || busy) return;
+                action.run();
+                drawTools();
+              }), new LinearLayout.LayoutParams(0, -1, 1));
+              if (Build.VERSION.SDK_INT >= 33) tools.getChildAt(tools.getChildCount() - 1).setBackground(null);
+            }
+
+            private void drawTools() {
+              tools.removeAllViews();
+              tool("⚡" + new String[]{"Off", "On", "Auto"}[flash], () -> {
+                flash = (flash + 1) % 3;
+                cam.setImageCaptureFlashMode(flash == 0 ? ImageCapture.FLASH_MODE_OFF
+                    : flash == 1 ? ImageCapture.FLASH_MODE_ON : ImageCapture.FLASH_MODE_AUTO);
+              });
+              tool("⏱" + timer + "s", () -> timer = timer == 0 ? 3 : timer == 3 ? 10 : 0);
+              tool(grid ? "Grid ✓" : "Grid", () -> {
+                grid = !grid;
+                lines.setVisibility(grid ? View.VISIBLE : View.GONE);
+              });
+              tool("EV " + ev, () -> {
+                if (cam.getCameraControl() == null) return;
+                ev = ev >= 2 ? -2 : ev + 1;
+                cam.getCameraControl().setExposureCompensationIndex(ev);
+              });
+              if (video) {
+                tool(new String[]{"FHD", "4K", "HD"}[quality], () -> {
+                  quality = (quality + 1) % 3;
+                  Quality q = quality == 0 ? Quality.FHD : quality == 1 ? Quality.UHD : Quality.HD;
+                  cam.setVideoCaptureQualitySelector(QualitySelector.from(q,
+                      FallbackStrategy.lowerQualityOrHigherThan(q)));
+                });
+                tool(sound ? "Mic ✓" : "Mic ✗", () -> sound = !sound
+                    && checkSelfPermission(Manifest.permission.RECORD_AUDIO) == 0);
+              } else {
+                tool(look ? "Look ✓" : "Look ✗", () -> look = !look);
+                if (mode == 4) tool("Finish " + shots.size(), () -> finishPano());
+              }
+            }
+
+            private void circle(int color, int radius) {
+              GradientDrawable s = new GradientDrawable();
+              s.setColor(color);
+              s.setCornerRadius(radius);
+              s.setStroke(dp(6), 0x80FFFFFF);
+              shutter.setBackground(s);
+            }
+
+            private void setMode(int m) {
+              if (recording != null || busy) return;
+              mode = m;
+              video = m == 1;
+              shots.clear();
+              CameraSelector base = front ? CameraSelector.DEFAULT_FRONT_CAMERA
+                  : CameraSelector.DEFAULT_BACK_CAMERA;
+              try {
+                cam.setCameraSelector(base);
+                cam.setEnabledUseCases(video ? CameraController.VIDEO_CAPTURE : CameraController.IMAGE_CAPTURE);
+                if (m == 2 || m == 3) {
+                  int e = m == 2 ? ExtensionMode.BOKEH : ExtensionMode.NIGHT;
+                  if (ext != null && ext.isExtensionAvailable(base, e)) {
+                    cam.setCameraSelector(ext.getExtensionEnabledCameraSelector(base, e));
+                  } else toast(NAMES[m] + " is not available on this camera");
+                }
+              } catch (RuntimeException e) { toast("Mode not supported"); }
+              for (int k = 0; k < 5; k++) tabs[k].setTextColor(k == m ? Color.YELLOW : Color.WHITE);
+              circle(video ? Color.RED : Color.WHITE, dp(42));
+              drawTools();
+              if (m == 4) toast("Take 2 to 6 overlapping shots, moving right. Then tap Finish.");
+            }
+
+            private void loadExtensions() {
+              var pf = ProcessCameraProvider.getInstance(this);
+              pf.addListener(() -> {
+                try {
+                  var ef = ExtensionsManager.getInstanceAsync(this, pf.get());
+                  ef.addListener(() -> {
+                    try { ext = ef.get(); } catch (Exception e) { toast("Portrait not available"); }
+                  }, ContextCompat.getMainExecutor(this));
+                } catch (Exception e) { toast("Portrait not available"); }
+              }, ContextCompat.getMainExecutor(this));
+            }
+
+            private void zoom(float z) {
+              ZoomState st = cam.getZoomState().getValue();
+              if (st == null) return;
+              if (z < st.getMinZoomRatio() || z > st.getMaxZoomRatio()) toast("Lens not available");
+              else cam.setZoomRatio(z);
+            }
+
+            private void finishPano() {
+              if (shots.size() < 2) { toast("Take at least 2 shots"); return; }
+              busy = true;
+              ArrayList<Bitmap> list = new ArrayList<>(shots);
+              shots.clear();
+              worker.execute(() -> {
+                try { write(stitch(list)); done("Panorama saved"); }
+                catch (Throwable e) { done("Panorama failed"); }
+              });
+            }
+
+            private int[] offset(Bitmap a, Bitmap b) {
+              int w = 120, h = a.getHeight() * w / a.getWidth();
+              int[] p = new int[w * h], q = new int[w * h];
+              Bitmap.createScaledBitmap(a, w, h, true).getPixels(p, 0, w, 0, 0, w, h);
+              Bitmap.createScaledBitmap(b, w, h, true).getPixels(q, 0, w, 0, 0, w, h);
+              double best = 1e9;
+              int bx = w / 2, by = 0;
+              for (int dx = 24; dx <= 108; dx++) {
+                for (int dy = -10; dy <= 10; dy++) {
+                  long sum = 0;
+                  int n = 0;
+                  for (int y = 10; y < h - 10; y += 3) {
+                    for (int x = dx; x < w; x += 2) {
+                      sum += Math.abs(Color.green(p[y * w + x]) - Color.green(q[(y - dy) * w + x - dx]));
+                      n++;
+                    }
+                  }
+                  if ((double) sum / n < best) { best = (double) sum / n; bx = dx; by = dy; }
+                }
+              }
+              return new int[]{bx * a.getWidth() / w, by * a.getWidth() / w};
+            }
+
+            private Bitmap stitch(ArrayList<Bitmap> list) {
+              int n = list.size(), w = list.get(0).getWidth(), h = list.get(0).getHeight();
+              int[] x = new int[n], y = new int[n];
+              int top = 0, low = 0;
+              for (int k = 1; k < n; k++) {
+                int[] o = offset(list.get(k - 1), list.get(k));
+                x[k] = x[k - 1] + o[0];
+                y[k] = y[k - 1] + o[1];
+                top = Math.max(top, y[k]);
+                low = Math.min(low, y[k]);
+              }
+              Bitmap out = Bitmap.createBitmap(x[n - 1] + w, h - (top - low), Bitmap.Config.ARGB_8888);
+              Canvas c = new Canvas(out);
+              for (int k = 0; k < n; k++) {
+                int cut = k == 0 ? 0 : Math.max(0, (x[k - 1] + w - x[k]) / 2);
+                c.drawBitmap(list.get(k), new Rect(cut, 0, w, h),
+                    new Rect(x[k] + cut, y[k] - top, x[k] + w, y[k] - top + h), null);
+              }
+              return out;
+            }
+
+            private void press() {
+              if (recording != null) { recording.stop(); return; }
+              if (busy) return;
+              busy = true;
+              countdown(timer);
+            }
+
+            private void countdown(int left) {
+              if (isDestroyed()) return;
+              if (left > 0) {
+                toast(String.valueOf(left));
+                shutter.postDelayed(() -> countdown(left - 1), 1000);
+                return;
+              }
+              busy = false;
+              try {
+                if (video) record(); else takePhoto();
+              } catch (RuntimeException e) { busy = false; toast("Camera not ready"); }
+            }
+
+            private ContentValues values(String type, String ext) {
+              ContentValues cv = new ContentValues();
+              cv.put(MediaStore.MediaColumns.DISPLAY_NAME, "CAM_" + System.currentTimeMillis() + ext);
+              cv.put(MediaStore.MediaColumns.MIME_TYPE, type);
+              cv.put(MediaStore.MediaColumns.RELATIVE_PATH, "DCIM/Camera");
+              return cv;
+            }
+
+            private void record() {
+              MediaStoreOutputOptions out = new MediaStoreOutputOptions.Builder(getContentResolver(),
+                  MediaStore.Video.Media.EXTERNAL_CONTENT_URI)
+                  .setContentValues(values("video/mp4", ".mp4")).build();
+              cam.enableTorch(flash == 1);
+              recording = cam.startRecording(out, AudioConfig.create(sound),
+                  ContextCompat.getMainExecutor(this), event -> {
+                if (event instanceof VideoRecordEvent.Finalize) {
+                  recording = null;
+                  cam.enableTorch(false);
+                  circle(Color.RED, dp(42));
+                  toast(((VideoRecordEvent.Finalize) event).hasError() ? "Video problem" : "Video saved");
+                }
+              });
+              circle(Color.RED, dp(16));
+            }
+
+            private void takePhoto() {
+              busy = true;
+              cam.takePicture(worker, new ImageCapture.OnImageCapturedCallback() {
+                @Override public void onCaptureSuccess(ImageProxy image) {
+                  String msg = mode == 4 ? "Shot added" : "Saved to Gallery";
+                  try { save(image); } catch (Throwable e) { msg = "Could not save photo"; }
+                  image.close();
+                  done(msg);
+                }
+                @Override public void onError(ImageCaptureException e) { done("Photo failed"); }
+              });
+            }
+
+            private void done(String msg) {
+              runOnUiThread(() -> { busy = false; toast(msg); });
             }
 
             @androidx.annotation.RequiresApi(33)
@@ -146,6 +441,9 @@ jobs:
                   uniform shader img;
                   uniform float4 bar;
                   uniform float4 btn;
+                  uniform float4 top;
+                  uniform float4 mid;
+                  uniform float4 len;
                   float sdf(float2 p, float4 r) {
                     float2 h = (r.zw - r.xy) * 0.5;
                     float rad = min(h.x, h.y);
@@ -163,23 +461,33 @@ jobs:
                     half4 c = half4(0);
                     for (int x = -3; x <= 3; x++) {
                       for (int y = -3; y <= 3; y++) {
-                        c += img.eval(q + float2(x, y) * 7.0);
+                        c += img.eval(q + float2(x, y) * 4.0);
                       }
                     }
                     c /= 49.0;
-                    c.rgb = mix(c.rgb, half3(1), 0.14);
-                    c.rgb += half3(smoothstep(-5.0, 0.0, d) * (0.2 + 0.35 * abs(n.y)));
+                    c.r = mix(c.r, img.eval(q - n * edge * 14.0).r, edge * 0.6);
+                    c.b = mix(c.b, img.eval(q + n * edge * 14.0).b, edge * 0.6);
+                    float grey = dot(c.rgb, half3(0.299, 0.587, 0.114));
+                    c.rgb = mix(half3(grey), c.rgb, 1.9) * 1.06 + 0.03;
+                    c.rgb += half3(smoothstep(-4.0, 0.0, d) * (0.15 + 0.5 * abs(n.x + n.y) * 0.7));
                     return c;
                   }
                   half4 main(float2 p) {
                     if (sdf(p, btn) < 0.0) return glass(p, btn);
                     if (sdf(p, bar) < 0.0) return glass(p, bar);
+                    if (sdf(p, top) < 0.0) return glass(p, top);
+                    if (sdf(p, mid) < 0.0) return glass(p, mid);
+                    if (sdf(p, len) < 0.0) return glass(p, len);
                     return img.eval(p);
                   }
                   """);
               sh.setFloatUniform("bar", bar.getLeft(), bar.getTop(), bar.getRight(), bar.getBottom());
               float x = bar.getLeft() + flip.getLeft(), y = bar.getTop() + flip.getTop();
               sh.setFloatUniform("btn", x, y, x + flip.getWidth(), y + flip.getHeight());
+              for (Object[] r : new Object[][]{{"top", tools}, {"mid", modes}, {"len", lenses}}) {
+                View g = (View) r[1];
+                sh.setFloatUniform((String) r[0], g.getLeft(), g.getTop(), g.getRight(), g.getBottom());
+              }
               preview.setRenderEffect(RenderEffect.createRuntimeShaderEffect(sh, "img"));
             }
 
@@ -195,40 +503,6 @@ jobs:
 
             private void toast(String t) { Toast.makeText(this, t, Toast.LENGTH_SHORT).show(); }
 
-            private void startCamera() {
-              var future = ProcessCameraProvider.getInstance(this);
-              future.addListener(() -> {
-                try {
-                  ProcessCameraProvider p = future.get();
-                  Preview view = new Preview.Builder().build();
-                  view.setSurfaceProvider(preview.getSurfaceProvider());
-                  capture = new ImageCapture.Builder()
-                      .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY).build();
-                  p.unbindAll();
-                  p.bindToLifecycle(this, front ? CameraSelector.DEFAULT_FRONT_CAMERA
-                      : CameraSelector.DEFAULT_BACK_CAMERA, view, capture);
-                } catch (Exception e) { toast("Camera could not start"); }
-              }, ContextCompat.getMainExecutor(this));
-            }
-
-            private void takePhoto(View button) {
-              if (capture == null) return;
-              button.setEnabled(false);
-              capture.takePicture(worker, new ImageCapture.OnImageCapturedCallback() {
-                @Override public void onCaptureSuccess(ImageProxy image) {
-                  String msg = "Saved to Gallery";
-                  try { save(image); } catch (Throwable e) { msg = "Could not save photo"; }
-                  image.close();
-                  done(button, msg);
-                }
-                @Override public void onError(ImageCaptureException e) { done(button, "Photo failed"); }
-              });
-            }
-
-            private void done(View button, String msg) {
-              runOnUiThread(() -> { button.setEnabled(true); toast(msg); });
-            }
-
             private void save(ImageProxy image) throws IOException {
               var buf = image.getPlanes()[0].getBuffer();
               byte[] data = new byte[buf.remaining()];
@@ -239,23 +513,32 @@ jobs:
               src = Bitmap.createBitmap(src, 0, 0, src.getWidth(), src.getHeight(), m, true);
 
               // Warm, slightly bright look
-              ColorMatrix look = new ColorMatrix(new float[]{
+              ColorMatrix matrix = new ColorMatrix(new float[]{
                   1.04f, 0, 0, 0, 4,
                   0, 1.01f, 0, 0, 3,
                   0, 0, 0.95f, 0, 2,
                   0, 0, 0, 1, 0});
               ColorMatrix sat = new ColorMatrix();
               sat.setSaturation(1.06f);
-              look.postConcat(sat);
+              matrix.postConcat(sat);
               Bitmap out = Bitmap.createBitmap(src.getWidth(), src.getHeight(), Bitmap.Config.ARGB_8888);
               Paint paint = new Paint();
-              paint.setColorFilter(new ColorMatrixColorFilter(look));
+              paint.setColorFilter(look ? new ColorMatrixColorFilter(matrix) : null);
               new Canvas(out).drawBitmap(src, 0, 0, paint);
 
-              ContentValues cv = new ContentValues();
-              cv.put(MediaStore.Images.Media.DISPLAY_NAME, "IMG_" + System.currentTimeMillis() + ".jpg");
-              cv.put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg");
-              cv.put(MediaStore.Images.Media.RELATIVE_PATH, "DCIM/Camera");
+              if (mode == 4) {
+                if (shots.size() < 6) {
+                  Bitmap small = Bitmap.createScaledBitmap(out,
+                      out.getWidth() * 1600 / out.getHeight(), 1600, true);
+                  runOnUiThread(() -> { shots.add(small); drawTools(); });
+                }
+                return;
+              }
+              write(out);
+            }
+
+            private void write(Bitmap out) throws IOException {
+              ContentValues cv = values("image/jpeg", ".jpg");
               Uri uri = getContentResolver().insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cv);
               try (OutputStream os = getContentResolver().openOutputStream(uri)) {
                 out.compress(Bitmap.CompressFormat.JPEG, 95, os);
