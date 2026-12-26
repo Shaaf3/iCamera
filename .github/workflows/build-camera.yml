@@ -49,20 +49,18 @@ jobs:
             implementation 'androidx.camera:camera-view:1.3.4'
             implementation 'androidx.camera:camera-video:1.3.4'
             implementation 'androidx.camera:camera-extensions:1.3.4'
-            implementation 'com.google.mlkit:segmentation-selfie:16.0.0-beta6'
           }
           EOF
           mkdir -p app/src/main/res/drawable
           cat > app/src/main/res/drawable/icon.xml <<'EOF'
           <vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="108dp"
               android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
-            <path android:fillColor="#0F4C5C" android:pathData="M0,0h108v108h-108z"/>
-            <path android:fillColor="#40FF9F1C" android:pathData="M108,30v78h-80z"/>
-            <path android:fillColor="#38FFFFFF" android:strokeColor="#B3FFFFFF" android:strokeWidth="1.2" android:pathData="M54,18a36,36 0,1 1,-0.1 0z"/>
-            <path android:fillColor="#66FFFFFF" android:pathData="M25,45C30,29 43,21 57,22C72,23 82,32 86,42C70,32 43,31 25,45Z"/>
-            <path android:fillColor="#E60B1220" android:strokeColor="#80FFFFFF" android:strokeWidth="1" android:pathData="M54,32a22,22 0,1 1,-0.1 0z"/>
-            <path android:fillColor="#2563A8" android:pathData="M54,42a12,12 0,1 1,-0.1 0z"/>
-            <path android:fillColor="#CCFFFFFF" android:pathData="M49,45a3.5,3.5 0,1 1,-0.1 0z"/>
+            <path android:fillColor="#6E8FB0" android:pathData="M0,0h108v108h-108z"/>
+            <path android:fillColor="#55E9F6FF" android:pathData="M0,0h108v40C75,62 40,45 0,75Z"/>
+            <path android:fillColor="#66FFFFFF" android:strokeColor="#E6FFFFFF" android:strokeWidth="1.5" android:pathData="M34,24h40a14,14 0,0 1,14 14v32a14,14 0,0 1,-14 14h-40a14,14 0,0 1,-14 -14v-32a14,14 0,0 1,14 -14z"/>
+            <path android:fillColor="#80FFFFFF" android:strokeColor="#FFFFFFFF" android:strokeWidth="1.2" android:pathData="M54,33a21,21 0,1 1,-0.1 0z"/>
+            <path android:fillColor="#73BFD9F2" android:strokeColor="#CCFFFFFF" android:strokeWidth="1" android:pathData="M54,42a12,12 0,1 1,-0.1 0z"/>
+            <path android:fillColor="#E6FFFFFF" android:pathData="M49,45a3.5,3.5 0,1 1,-0.1 0z"/>
           </vector>
           EOF
           if [ -f "$GITHUB_WORKSPACE/icon.png" ]; then
@@ -74,7 +72,7 @@ jobs:
             <uses-feature android:name="android.hardware.camera" />
             <uses-permission android:name="android.permission.CAMERA" />
             <uses-permission android:name="android.permission.RECORD_AUDIO" />
-            <application android:label="Camera" android:icon="@drawable/icon" android:largeHeap="true"
+            <application android:label="Camera" android:icon="@drawable/icon"
                 android:theme="@android:style/Theme.Material.NoActionBar">
               <activity android:name=".MainActivity" android:exported="true"
                   android:screenOrientation="portrait">
@@ -95,13 +93,9 @@ jobs:
           import android.graphics.drawable.GradientDrawable;
           import android.net.Uri;
           import android.os.*;
-          import com.google.android.gms.tasks.Tasks;
-          import com.google.mlkit.vision.common.InputImage;
-          import com.google.mlkit.vision.segmentation.*;
-          import com.google.mlkit.vision.segmentation.selfie.SelfieSegmenterOptions;
+          import android.provider.MediaStore;
           import android.hardware.camera2.CameraCharacteristics;
           import android.hardware.camera2.CameraManager;
-          import android.provider.MediaStore;
           import android.view.*;
           import android.widget.*;
           import androidx.activity.ComponentActivity;
@@ -132,9 +126,10 @@ jobs:
             private int mode;
             private int prof;
             private String lensId;
-            private boolean expanded, macro, hdr = true;
+            private boolean expanded, macro;
             private LinearLayout panel;
             private View blob;
+            private Bitmap grain;
             private Object glassShader;
             private final int[][] pro = new int[2][4];
             private boolean stab = true, panning, mirror = true, click = false;
@@ -204,7 +199,7 @@ jobs:
               drop.setColor(0x30FFFFFF);
               drop.setStroke(dp(1), 0xCCFFFFFF);
               drop.setCornerRadius(dp(20));
-              blob.setBackground(drop);
+              blob.setBackground(glass(dp(20)));
               FrameLayout.LayoutParams dr = new FrameLayout.LayoutParams(dp(68), dp(40),
                   Gravity.BOTTOM | Gravity.LEFT);
               dr.bottomMargin = dp(172);
@@ -305,7 +300,7 @@ jobs:
               sheet.setColor(0x59000000);
               sheet.setStroke(dp(1), 0x99FFFFFF);
               sheet.setCornerRadius(170);
-              panel.setBackground(sheet);
+              panel.setBackground(glass(dp(56)));
               panel.setClickable(true);
               panel.setVisibility(View.GONE);
               FrameLayout.LayoutParams sp = new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM);
@@ -316,7 +311,7 @@ jobs:
               if (Build.VERSION.SDK_INT >= 33) {
                 bar.setBackground(null);
                 slider.setBackground(null);
-                flip.setBackground(null);
+                flip.setBackground(glass(dp(32)));
                 for (ViewGroup g : new ViewGroup[]{tools, modes}) {
                 if (g == modes) { g.setTag("glass"); continue; }
                   g.setTag("glass");
@@ -338,6 +333,7 @@ jobs:
               TextView t = new TextView(this);
               t.setText(text);
               t.setTextColor(Color.WHITE);
+              t.setShadowLayer(dp(3), 0, dp(1), 0x80000000);
               t.setTextSize(13);
               t.setGravity(Gravity.CENTER);
               t.setBackground(glass(dp(24)));
@@ -504,9 +500,9 @@ jobs:
 
             private void settings() {
               openSheet("Settings");
-              String[] names = {"Grid", "Colour look and denoise", "Mirror front photos", "Stabilisation", "HDR for bright light"};
-              boolean[] on = {grid, look, mirror, stab, hdr};
-              for (int k = 0; k < 5; k++) {
+              String[] names = {"Grid", "Colour look and denoise", "Mirror front photos", "Stabilisation"};
+              boolean[] on = {grid, look, mirror, stab};
+              for (int k = 0; k < 4; k++) {
                 final int n = k;
                 Switch row = new Switch(this);
                 row.setText(names[k]);
@@ -518,7 +514,6 @@ jobs:
                   if (n == 1) { look = v; refresh(); }
                   if (n == 2) mirror = v;
                   if (n == 3) { stab = v; applyCamera(); }
-                  if (n == 4) hdr = v;
                 });
                 panel.addView(row, new LinearLayout.LayoutParams(-1, dp(52)));
               }
@@ -568,7 +563,7 @@ jobs:
             }
 
             private void applyCamera() {
-              if (cam.getCameraControl() == null) return;
+              if (cam.getCameraControl() == null || mode == 2 || mode == 3) return;
               int[] set = pro[video ? 1 : 0];
               CaptureRequestOptions.Builder o = new CaptureRequestOptions.Builder();
               o.setCaptureRequestOption(CaptureRequest.NOISE_REDUCTION_MODE,
@@ -692,9 +687,23 @@ jobs:
               try {
                 cam.setCameraSelector(base);
                 cam.setEnabledUseCases(video ? CameraController.VIDEO_CAPTURE : CameraController.IMAGE_CAPTURE);
+                if (m == 2 || m == 3) {
+                  int e = m == 2 ? ExtensionMode.BOKEH : ExtensionMode.NIGHT;
+                  if (ext != null && ext.isExtensionAvailable(base, e)) {
+                    cam.setCameraSelector(ext.getExtensionEnabledCameraSelector(base, e));
+                  } else toast(NAMES[m] + " is not available on this camera");
+                }
               } catch (RuntimeException e) { toast("Mode not supported"); }
               for (int k = 0; k < 5; k++) tabs[k].setTextColor(k == m ? 0xFFFFD60A : Color.WHITE);
               placeBlob(m);
+              if (m == 2 || m == 3) shutter.postDelayed(() -> {
+                if (mode == m && preview.getPreviewStreamState().getValue()
+                    != PreviewView.StreamState.STREAMING) {
+                  toast(NAMES[m] + " did not start on this phone");
+                  busy = false;
+                  setMode(0);
+                }
+              }, 3500);
               if (video) cam.setVideoCaptureQualitySelector(QualitySelector.from(pick(),
                   FallbackStrategy.lowerQualityOrHigherThan(pick())));
               circle(video ? Color.RED : Color.WHITE, dp(42));
@@ -874,107 +883,16 @@ jobs:
 
             private void takePhoto() {
               busy = true;
-              int count = mode == 3 ? 6 : mode == 0 && hdr && flash == 0 ? 2 : 1;
-              if (mode == 3) toast("Hold still");
-              shot(0, count, new Bitmap[1]);
-            }
-
-            private void exposure(int index) {
-              if (cam.getCameraControl() != null) cam.getCameraControl().setExposureCompensationIndex(index);
-            }
-
-            private void shot(int k, int count, Bitmap[] sum) {
-              boolean dark = count == 2 && k == 1;
-              if (dark && cam.getCameraInfo() != null) {
-                ExposureState state = cam.getCameraInfo().getExposureState();
-                float step = state.getExposureCompensationStep().floatValue();
-                if (step > 0) exposure(state.getExposureCompensationRange().clamp(Math.round(ev - 2 / step)));
-              }
-              shutter.postDelayed(() -> cam.takePicture(worker, new ImageCapture.OnImageCapturedCallback() {
+              shutter.postDelayed(() -> busy = false, 12000);
+              cam.takePicture(worker, new ImageCapture.OnImageCapturedCallback() {
                 @Override public void onCaptureSuccess(ImageProxy image) {
-                  try {
-                    Bitmap frame = decode(image);
-                    image.close();
-                    if (k == 0) sum[0] = frame.copy(Bitmap.Config.ARGB_8888, true);
-                    else merge(sum[0], frame, k, count == 2);
-                    if (k + 1 < count) {
-                      runOnUiThread(() -> shot(k + 1, count, sum));
-                      return;
-                    }
-                    if (count > 1) tone(sum[0], count == 2 ? 0.88 : 0.75);
-                    if (mode == 2) portrait(sum[0]);
-                    save(sum[0]);
-                    finishShot(mode == 4 ? "Shot added" : "Saved to Gallery");
-                  } catch (Throwable e) { finishShot("Could not save photo"); }
+                  String msg = mode == 4 ? "Shot added" : "Saved to Gallery";
+                  try { save(image); } catch (Throwable e) { msg = "Could not save photo"; }
+                  image.close();
+                  done(msg);
                 }
-                @Override public void onError(ImageCaptureException e) { finishShot("Photo failed"); }
-              }), dark ? 450 : 0);
-            }
-
-            private void finishShot(String msg) {
-              runOnUiThread(() -> exposure(ev));
-              done(msg);
-            }
-
-            // HDR takes bright areas from the dark frame. Night averages frames to cut noise.
-            private void merge(Bitmap base, Bitmap next, int k, boolean isHdr) {
-              int w = Math.min(base.getWidth(), next.getWidth()), h = Math.min(base.getHeight(), next.getHeight());
-              int[] p = new int[w], q = new int[w];
-              for (int y = 0; y < h; y++) {
-                base.getPixels(p, 0, w, 0, y, w, 1);
-                next.getPixels(q, 0, w, 0, y, w, 1);
-                for (int x = 0; x < w; x++) {
-                  int lum = Color.green(p[x]);
-                  float mix = isHdr ? Math.max(0, Math.min(1, (lum - 170) / 70f))
-                      : Math.abs(lum - Color.green(q[x])) < 40 ? 1f / (k + 1) : 0;
-                  p[x] = Color.rgb(
-                      (int) (Color.red(p[x]) * (1 - mix) + Color.red(q[x]) * mix),
-                      (int) (lum * (1 - mix) + Color.green(q[x]) * mix),
-                      (int) (Color.blue(p[x]) * (1 - mix) + Color.blue(q[x]) * mix));
-                }
-                base.setPixels(p, 0, w, 0, y, w, 1);
-              }
-            }
-
-            private void tone(Bitmap b, double gamma) {
-              int[] lut = new int[256];
-              for (int i = 0; i < 256; i++) lut[i] = (int) Math.round(255 * Math.pow(i / 255.0, gamma));
-              int w = b.getWidth();
-              int[] p = new int[w];
-              for (int y = 0; y < b.getHeight(); y++) {
-                b.getPixels(p, 0, w, 0, y, w, 1);
-                for (int x = 0; x < w; x++)
-                  p[x] = Color.rgb(lut[Color.red(p[x])], lut[Color.green(p[x])], lut[Color.blue(p[x])]);
-                b.setPixels(p, 0, w, 0, y, w, 1);
-              }
-            }
-
-            // Keeps the person sharp and blurs everything else.
-            private void portrait(Bitmap b) throws Exception {
-              int w = b.getWidth(), h = b.getHeight();
-              Bitmap small = Bitmap.createScaledBitmap(b, 768, h * 768 / w, true);
-              Segmenter segmenter = Segmentation.getClient(new SelfieSegmenterOptions.Builder()
-                  .setDetectorMode(SelfieSegmenterOptions.SINGLE_IMAGE_MODE).build());
-              SegmentationMask mask = Tasks.await(segmenter.process(InputImage.fromBitmap(small, 0)));
-              int mw = mask.getWidth(), mh = mask.getHeight();
-              java.nio.FloatBuffer person = mask.getBuffer().asFloatBuffer();
-              Bitmap soft = Bitmap.createScaledBitmap(
-                  Bitmap.createScaledBitmap(small, 96, small.getHeight() / 8, true), w / 4, h / 4, true);
-              int[] p = new int[w], q = new int[soft.getWidth()];
-              for (int y = 0; y < h; y++) {
-                b.getPixels(p, 0, w, 0, y, w, 1);
-                soft.getPixels(q, 0, q.length, 0, Math.min(y / 4, soft.getHeight() - 1), q.length, 1);
-                for (int x = 0; x < w; x++) {
-                  float keep = person.get(y * mh / h * mw + x * mw / w);
-                  int back = q[Math.min(x / 4, q.length - 1)];
-                  p[x] = Color.rgb(
-                      (int) (Color.red(p[x]) * keep + Color.red(back) * (1 - keep)),
-                      (int) (Color.green(p[x]) * keep + Color.green(back) * (1 - keep)),
-                      (int) (Color.blue(p[x]) * keep + Color.blue(back) * (1 - keep)));
-                }
-                b.setPixels(p, 0, w, 0, y, w, 1);
-              }
-              segmenter.close();
+                @Override public void onError(ImageCaptureException e) { done("Photo failed"); }
+              });
             }
 
             private void done(String msg) {
@@ -1076,19 +994,44 @@ jobs:
               preview.setRenderEffect(RenderEffect.createRuntimeShaderEffect(sh, "img"));
             }
 
-            private GradientDrawable glass(int radius) {
-              GradientDrawable g = new GradientDrawable(GradientDrawable.Orientation.TL_BR,
-                  new int[]{0x66FFFFFF, 0x1AFFFFFF, 0x40FFFFFF});
-              g.setCornerRadius(radius);
-              g.setStroke(dp(1), 0x99FFFFFF);
-              return g;
+            private android.graphics.drawable.Drawable glass(int radius) {
+              if (grain == null) {
+                grain = Bitmap.createBitmap(96, 96, Bitmap.Config.ARGB_8888);
+                java.util.Random random = new java.util.Random(7);
+                for (int x = 0; x < 96; x++)
+                  for (int y = 0; y < 96; y++)
+                    grain.setPixel(x, y, Color.argb(random.nextInt(46), 255, 255, 255));
+              }
+              return new android.graphics.drawable.Drawable() {
+                private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+                @Override public void draw(Canvas c) {
+                  RectF r = new RectF(getBounds());
+                  r.inset(dp(1), dp(1));
+                  float round = Math.min(radius, Math.min(r.width(), r.height()) / 2);
+                  paint.setStyle(Paint.Style.FILL);
+                  paint.setShader(new LinearGradient(r.left, r.top, r.right, r.bottom,
+                      new int[]{0x66E8F4FF, 0x2EDDEBFA, 0x4DFFFFFF}, null, Shader.TileMode.CLAMP));
+                  c.drawRoundRect(r, round, round, paint);
+                  paint.setShader(new BitmapShader(grain, Shader.TileMode.REPEAT, Shader.TileMode.REPEAT));
+                  c.drawRoundRect(r, round, round, paint);
+                  paint.setStyle(Paint.Style.STROKE);
+                  paint.setStrokeWidth(dp(1));
+                  paint.setShader(new LinearGradient(r.left, r.top, r.right, r.bottom,
+                      new int[]{0xF2FFFFFF, 0x33FFFFFF, 0xB3FFFFFF}, null, Shader.TileMode.CLAMP));
+                  c.drawRoundRect(r, round, round, paint);
+                }
+                @Override public void getOutline(Outline o) { o.setRoundRect(getBounds(), radius); }
+                @Override public void setAlpha(int alpha) {}
+                @Override public void setColorFilter(ColorFilter f) {}
+                @Override public int getOpacity() { return PixelFormat.TRANSLUCENT; }
+              };
             }
 
             private int dp(int v) { return (int) (v * getResources().getDisplayMetrics().density); }
 
             private void toast(String t) { Toast.makeText(this, t, Toast.LENGTH_SHORT).show(); }
 
-            private Bitmap decode(ImageProxy image) {
+            private void save(ImageProxy image) throws IOException {
               var buf = image.getPlanes()[0].getBuffer();
               byte[] data = new byte[buf.remaining()];
               buf.get(data);
@@ -1098,10 +1041,6 @@ jobs:
               if (front && mirror) m.postScale(-1, 1);
               src = Bitmap.createBitmap(src, 0, 0, src.getWidth(), src.getHeight(), m, true);
 
-              return src;
-            }
-
-            private void save(Bitmap src) throws IOException {
               // Warm, slightly bright look
               ColorMatrix matrix = new ColorMatrix(new float[]{
                   1.07f, 0, 0, 0, -18,
